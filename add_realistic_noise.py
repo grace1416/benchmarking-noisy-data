@@ -135,39 +135,70 @@ def fade_curves(n):
 # Noise pool
 # --------------------------------------------------------------------------- #
 class NoisePool:
-    def __init__(self, files, sr, cache_size=128, min_dur=0.3):
-        self.files = list(files)
-        self.sr = sr
-        self.cache = {}
-        self.cache_size = cache_size
-        self.min_len = int(min_dur * sr)
-        self.bad = set()
+    """
+    Deals noise clips like a shuffled deck: every usable clip is used once
+    before any clip repeats, shared across ALL clean files and sample rates,
+    so the whole noise dataset gets spread over the output.
+    """
 
-    def get(self, rng, tries=20):
-        """Return (name, audio) of a random usable noise clip."""
+    def __init__(self, files, seed, cache_size=128, min_dur=0.3):
+        self.files = list(files)
+        self.deck_rng = np.random.default_rng(seed)
+        self.deck = []
+        self.cache = {}            # (idx, sr) -> audio
+        self.cache_size = cache_size
+        self.min_dur = min_dur
+        self.bad = set()
+        self.use_count = {}        # idx -> times used
+
+    def _refill(self):
+        good = [i for i in range(len(self.files)) if i not in self.bad]
+        if not good:
+            raise RuntimeError("No usable noise clips (all are silent/short/unreadable).")
+        self.deck = list(self.deck_rng.permutation(good))
+
+    def draw(self, sr, tries=200):
+        """Return (name, audio at sr) of the next usable clip in the deck."""
         for _ in range(tries):
-            idx = int(rng.integers(len(self.files)))
+            if not self.deck:
+                self._refill()
+            idx = int(self.deck.pop())
             if idx in self.bad:
                 continue
-            path = self.files[idx]
-            if idx not in self.cache:
+            key = (idx, sr)
+            if key not in self.cache:
+                path = self.files[idx]
                 try:
-                    x, _ = load_mono(path, self.sr)
+                    x, _ = load_mono(path, sr)
                 except Exception as e:
                     print(f"[warn] cannot read noise {path}: {e}", file=sys.stderr)
                     self.bad.add(idx)
                     continue
-                if len(x) < self.min_len or rms(x) < 1e-4:
+                if len(x) < int(self.min_dur * sr) or rms(x) < 1e-4:
                     self.bad.add(idx)  # too short or silent
                     continue
                 if len(self.cache) >= self.cache_size:
                     self.cache.pop(next(iter(self.cache)))
-                self.cache[idx] = x
-            return path.name, self.cache[idx]
-        raise RuntimeError("Could not find a usable noise clip (all tried clips are silent/short/unreadable).")
+                self.cache[key] = x
+            self.use_count[idx] = self.use_count.get(idx, 0) + 1
+            return self.files[idx].name, self.cache[key]
+        raise RuntimeError("Could not find a usable noise clip.")
+
+    def view(self, sr):
+        return _PoolView(self, sr)
 
 
-def build_bed(n, sr, pool, rng, seg_range_s=(8.0, 25.0), xfade_range_s=(0.5, 1.5), seg_gain_db=2.0):
+class _PoolView:
+    """Binds the shared pool to one sample rate."""
+
+    def __init__(self, pool, sr):
+        self.pool, self.sr = pool, sr
+
+    def get(self, rng=None):
+        return self.pool.draw(self.sr)
+
+
+def build_bed(n, sr, pool, rng, seg_range_s=(4.0, 10.0), xfade_range_s=(0.4, 1.2), seg_gain_db=2.0):
     """Continuous noise bed from crossfaded random clip segments (unit RMS)."""
     out = np.zeros(n + int(seg_range_s[1] * sr) + sr, dtype=np.float32)
     used = []
@@ -265,7 +296,9 @@ def main():
     ap.add_argument("--snrs", type=float, nargs="+", default=[20, 15, 10, 5, 0], help="Target SNRs in dB.")
     ap.add_argument("--variants", type=int, default=1, help="Different noise realisations per file.")
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--events-per-min", type=float, default=2.0, help="Avg foreground noise events per minute (0 = off).")
+    ap.add_argument("--bed-seconds", type=float, nargs=2, default=[4.0, 10.0],
+                    help="Min/max length of each background clip segment. Shorter = more different noise clips used.")
+    ap.add_argument("--events-per-min", type=float, default=3.0, help="Avg foreground noise events per minute (0 = off).")
     ap.add_argument("--event-boost-db", type=float, nargs=2, default=[0.0, 8.0],
                     help="Event level range in dB relative to the background bed.")
     ap.add_argument("--drift-db", type=float, default=3.0, help="Max slow level drift of the bed, +/- dB.")
@@ -289,7 +322,7 @@ def main():
 
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = []
-    pools = {}
+    pool = NoisePool(noise_files, args.seed)
 
     for cf in clean_files:
         speech, sr = load_mono(cf)
@@ -298,7 +331,7 @@ def main():
         n = len(speech)
         sp_pow, active_frac = active_speech_power(speech, sr)
         lo, hi = speech_bandwidth(speech, sr)
-        pool = pools.setdefault(sr, NoisePool(noise_files, sr))
+        pview = pool.view(sr)
         rel = cf.relative_to(clean_dir)
         print(f"[file] {rel} | {n / sr:.1f}s @ {sr} Hz | speech active {active_frac * 100:.0f}% "
               f"| speech band ~{lo:.0f}-{hi:.0f} Hz")
@@ -308,9 +341,9 @@ def main():
             key = zlib.crc32(f"{args.seed}|{rel.as_posix()}|{v}".encode())
             rng = np.random.default_rng(key)
 
-            bed, bed_names = build_bed(n, sr, pool, rng)
+            bed, bed_names = build_bed(n, sr, pview, rng, seg_range_s=tuple(args.bed_seconds))
             bed *= gain_envelope(n, sr, rng, depth_db=args.drift_db)
-            events, ev_names = add_events(n, sr, pool, rng, args.events_per_min, tuple(args.event_boost_db))
+            events, ev_names = add_events(n, sr, pview, rng, args.events_per_min, tuple(args.event_boost_db))
             noise = bed + events
 
             lp = hp = None
@@ -373,6 +406,18 @@ def main():
     with (out_dir / "noise_mix_metadata.jsonl").open("w") as f:
         for r in rows:
             f.write(json.dumps({**r, "args": vars(args)}) + "\n")
+    used = len(pool.use_count)
+    usable = len(noise_files) - len(pool.bad)
+    print(f"\n[coverage] used {used} of {len(noise_files)} noise clips "
+          f"({100.0 * used / len(noise_files):.1f}%); {len(pool.bad)} skipped as silent/short/unreadable")
+    if used < usable:
+        print(f"[coverage] to use more clips: increase --variants (now {args.variants}), "
+              f"lower --bed-seconds, or raise --events-per-min")
+    with (out_dir / "noise_clip_usage.csv").open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["noise_file", "times_used"])
+        for i, p in enumerate(noise_files):
+            w.writerow([p.relative_to(noise_dir).as_posix(), "skipped" if i in pool.bad else pool.use_count.get(i, 0)])
     print(f"\n[done] {len(rows)} noisy files -> {out_dir}\n[done] metadata -> {meta_csv}")
 
 
